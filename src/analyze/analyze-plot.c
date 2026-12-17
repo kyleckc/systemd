@@ -189,7 +189,23 @@ static void plot_tooltip(const UnitTimes *ut) {
                 }
 }
 
-static int plot_unit_times(UnitTimes *u, double width, int y) {
+/* Rough estimate of the rendered width of a unit label in pixels. The SVG
+ * uses a 14px font, for which 8px per character is a close approximation.
+ * TODO: calculate the text width more accurately */
+static double unit_label_width(const UnitTimes *u) {
+        size_t n;
+
+        assert(u);
+        assert(u->name);
+
+        n = strlen(u->name);
+        if (u->time)
+                n += strlen(FORMAT_TIMESPAN(u->time, USEC_PER_MSEC)) + STRLEN(" ()");
+
+        return 8.0 * n;
+}
+
+static int plot_unit_times(UnitTimes *u, const BootTimes *boot, double width, int y) {
         bool b;
 
         if (!u->name)
@@ -205,6 +221,18 @@ static int plot_unit_times(UnitTimes *u, double width, int y) {
 
         /* place the text on the left if we have passed the half of the svg width */
         b = u->activating * SCALE_X < width / 2;
+        if (b) {
+                double text_start, text_width;
+
+                /* If the label would be cut off on the right but fits on the
+                 * left of the bar, place it there instead. Labels that fit
+                 * on neither side are handled by widening the SVG in
+                 * produce_plot_as_svg(). */
+                text_start = (boot->firmware_time + u->activating) * SCALE_X;
+                text_width = unit_label_width(u);
+                if (text_start + text_width > width && text_width <= text_start)
+                        b = false;
+        }
         if (u->time)
                 svg_text(b, u->activating, y, "%s (%s)",
                          u->name, FORMAT_TIMESPAN(u->time, USEC_PER_MSEC));
@@ -261,9 +289,8 @@ static int produce_plot_as_svg(
                 }
 
                 /* If the text cannot fit on the left side then
-                 * increase the svg width so it fits on the right.
-                 * TODO: calculate the text width more accurately */
-                text_width = 8.0 * strlen(u->name);
+                 * increase the svg width so it fits on the right. */
+                text_width = unit_label_width(u);
                 text_start = (boot->firmware_time + u->activating) * SCALE_X;
                 if (text_width > text_start && text_width + text_start > width)
                         width = text_width + text_start;
@@ -271,6 +298,24 @@ static int produce_plot_as_svg(
                 limit_times_to_boot(boot, u);
 
                 m++;
+        }
+
+        /* The header lines are drawn at the left edge, so make sure the
+         * SVG is wide enough for them as well, using the same 8px per
+         * character estimate as for the unit labels. */
+        width = MAX(width, 8.0 * strlen(pretty_times));
+        if (host) {
+                size_t header_len;
+
+                header_len = strlen(os_release_pretty_name(host->os_pretty_name, /* name= */ NULL)) +
+                                strlen(strempty(host->hostname)) +
+                                strlen(strempty(host->kernel_name)) +
+                                strlen(strempty(host->kernel_release)) +
+                                strlen(strempty(host->kernel_version)) +
+                                strlen(strempty(host->architecture)) +
+                                strlen(strempty(host->virtualization)) +
+                                STRLEN("  ()     ");
+                width = MAX(width, 8.0 * header_len);
         }
 
         svg("<?xml version=\"1.0\" standalone=\"no\"?>\n"
@@ -370,7 +415,7 @@ static int produce_plot_as_svg(
                 if (u->activating >= boot->userspace_time)
                         break;
 
-                y += plot_unit_times(u, width, y);
+                y += plot_unit_times(u, boot, width, y);
         }
 
         svg_bar("active", boot->userspace_time, boot->finish_time, y);
@@ -384,7 +429,7 @@ static int produce_plot_as_svg(
         y++;
 
         for (; u->has_data; u++)
-                y += plot_unit_times(u, width, y);
+                y += plot_unit_times(u, boot, width, y);
 
         svg("</g>\n");
 
