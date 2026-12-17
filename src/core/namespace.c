@@ -373,6 +373,27 @@ static const char* mount_entry_source(const MountEntry *p) {
         return p->source_malloc ?: p->source_const;
 }
 
+static void mount_entry_source_error_string(const MountEntry *m, char **reterr_path) {
+        assert(m);
+
+        /* Record the source as the offending path for errors that are about the source, so that the
+         * caller does not blame the mount point instead. For example, with BindPaths=/var/lib/foo:/data
+         * and /var/lib/foo missing, the error should name /var/lib/foo, not /data. Note that this is an
+         * error path, so no OOM check is done on purpose. */
+
+        if (!reterr_path || !mount_entry_source(m))
+                return;
+
+        /* Extension directories fall through to the bind mount handling, but their sources are already
+         * resolved in append_extensions(), and the existing handling in apply_mounts() deliberately
+         * reports no path for them. */
+        if (!IN_SET(m->mode, MOUNT_BIND, MOUNT_BIND_RECURSIVE))
+                return;
+
+        free(*reterr_path);
+        *reterr_path = strdup(mount_entry_source(m));
+}
+
 static const char* mount_entry_options(const MountEntry *p) {
         assert(p);
 
@@ -1828,7 +1849,8 @@ static int mount_bind(
 static int apply_one_mount(
                 const char *root_directory,
                 MountEntry *m,
-                const NamespaceParameters *p) {
+                const NamespaceParameters *p,
+                char **reterr_path) {
 
         _cleanup_free_ char *inaccessible = NULL;
         bool rbind = true, make = false;
@@ -1999,12 +2021,16 @@ static int apply_one_mount(
                  * just-created tmpfs, for example. */
                 if (m->create_source_dir) {
                         r = mkdir_p(mount_entry_source(m), m->source_dir_mode);
-                        if (r < 0)
+                        if (r < 0) {
+                                mount_entry_source_error_string(m, reterr_path);
                                 return log_debug_errno(r, "Failed to create source directory %s: %m", mount_entry_source(m));
+                        }
 
                         r = label_fix_full(AT_FDCWD, mount_entry_source(m), mount_entry_unprefixed_path(m), /* flags= */ 0, /* label_context= */ NULL);
-                        if (r < 0)
-                                return log_error_errno(r, "Failed to set label of the source directory %s: %m", mount_entry_source(m));
+                        if (r < 0) {
+                                mount_entry_source_error_string(m, reterr_path);
+                                return log_debug_errno(r, "Failed to set label of the source directory %s: %m", mount_entry_source(m));
+                        }
                 }
 
                 r = chase(mount_entry_source(m), /* root= */ NULL, CHASE_TRAIL_SLASH|CHASE_TRIGGER_AUTOFS, &chased, /* ret_fd= */ NULL);
@@ -2020,6 +2046,7 @@ static int apply_one_mount(
                                 }
                         }
 
+                        mount_entry_source_error_string(m, reterr_path);
                         return log_debug_errno(r, "Failed to follow symlinks on %s: %m", mount_entry_source(m));
                 }
 
@@ -2391,22 +2418,26 @@ static int apply_mounts(
                         }
 
                         /* Returns 1 if the mount should be post-processed, 0 otherwise */
-                        r = apply_one_mount(root, m, p);
+                        r = apply_one_mount(root, m, p, reterr_path);
                         if (r < 0) {
-                                /* For these modes ENOENT means that the source is missing, so report
-                                 * the source rather than the mount point. Extension sources are already
-                                 * resolved in append_extensions(), so ENOENT there means missing
-                                 * extension-release data, and the mount point is internal. Outside of
-                                 * the system scope images are mounted via mountfsd, and ENOENT may also
-                                 * mean that mountfsd is not available. In these cases report no path
-                                 * rather than claim that it does not exist. */
-                                if (r == -ENOENT && reterr_path && mount_entry_source(m) &&
+                                /* apply_one_mount() already records the source for errors that are
+                                 * about the source, such as a bind mount source that cannot be
+                                 * chased. For the remaining cases, ENOENT for these modes means
+                                 * that the source is missing, so report the source rather than the
+                                 * mount point. Extension sources are already resolved in
+                                 * append_extensions(), so ENOENT there means missing
+                                 * extension-release data, and the mount point is internal. Outside
+                                 * of the system scope images are mounted via mountfsd, and ENOENT
+                                 * may also mean that mountfsd is not available. In these cases
+                                 * report no path rather than claim that it does not exist. */
+                                if (r == -ENOENT && reterr_path && !*reterr_path && mount_entry_source(m) &&
                                     (IN_SET(m->mode, MOUNT_BIND, MOUNT_BIND_RECURSIVE) ||
                                      (m->mode == MOUNT_IMAGE && p->runtime_scope == RUNTIME_SCOPE_SYSTEM)))
                                         *reterr_path = strdup(mount_entry_source(m));
-                                else if (r != -ENOENT ||
-                                         !IN_SET(m->mode, MOUNT_IMAGE,
-                                                 MOUNT_EXTENSION_IMAGE, MOUNT_EXTENSION_DIRECTORY))
+                                else if ((!reterr_path || !*reterr_path) &&
+                                         (r != -ENOENT ||
+                                          !IN_SET(m->mode, MOUNT_IMAGE,
+                                                  MOUNT_EXTENSION_IMAGE, MOUNT_EXTENSION_DIRECTORY)))
                                         mount_entry_path_debug_string(root, m, reterr_path);
                                 return r;
                         }
@@ -3866,7 +3897,7 @@ static int refresh_apply_and_prune(const NamespaceParameters *p, MountList *ml) 
                 if (IN_SET(f->mode, MOUNT_EXTENSION_DIRECTORY, MOUNT_EXTENSION_IMAGE)) {
                         f->filter_class = IMAGE_CONFEXT;
 
-                        r = apply_one_mount("/", f, p);
+                        r = apply_one_mount("/", f, p, /* reterr_path= */ NULL);
                         if (r < 0)
                                 return r;
                         /* Nothing happened? Then it is not a confext, prune it from the lists */
