@@ -267,7 +267,17 @@
         <listitem><para>Specifies a file system FIFO (see <citerefentry
         project='man-pages'><refentrytitle>fifo</refentrytitle><manvolnum>7</manvolnum></citerefentry> for
         details) to listen on.  This expects an absolute file system path as argument.  Behavior otherwise is
-        very similar to the <varname>ListenDatagram=</varname> directive above.</para></listitem>
+        very similar to the <varname>ListenDatagram=</varname> directive above.</para>
+
+        <para>Note that unlike <constant>AF_UNIX</constant> sockets, a FIFO node left behind when the socket
+        unit is stopped is not unlinked before the unit is started again.  A pre-existing FIFO is only reused
+        if its access mode and ownership match what the service manager expects; in particular, when
+        <varname>SocketUser=</varname> or <varname>SocketGroup=</varname> is used, ownership of the node is
+        changed after creation, so a leftover node will cause the next start of the unit to fail with
+        <constant>EEXIST</constant> (<literal>File exists</literal>).  To avoid this, set
+        <varname>RemoveOnStop=yes</varname> (see below).  Placing the FIFO on a volatile file system such as
+        <filename>/run/</filename> only avoids the leftover node across reboots, not across restarts of the
+        socket unit within the same boot.</para></listitem>
       </varlistentry>
 
       <varlistentry>
@@ -919,7 +929,10 @@
         POSIX message queues, FIFOs, as well as any symlinks to them configured with
         <varname>Symlinks=</varname>. Normally, it should not be necessary to use this option, and is not
         recommended as services might continue to run after the socket unit has been terminated and it should
-        still be possible to communicate with them via their file system node. Defaults to
+        still be possible to communicate with them via their file system node.  An exception is
+        <varname>ListenFIFO=</varname> (and similarly <varname>ListenMessageQueue=</varname>) combined with
+        <varname>SocketUser=</varname> or <varname>SocketGroup=</varname>, where a leftover node prevents
+        the socket unit from being started again; see <varname>ListenFIFO=</varname> above. Defaults to
         off.</para>
 
         <xi:include href="version-info.xml" xpointer="v214"/></listitem>
